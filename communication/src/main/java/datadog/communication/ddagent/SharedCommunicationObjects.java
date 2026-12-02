@@ -6,11 +6,14 @@ import static datadog.trace.util.AgentThreadFactory.AGENT_THREAD_GROUP;
 import datadog.common.container.ContainerInfo;
 import datadog.communication.http.OkHttpUtils;
 import datadog.communication.http.SocketUtils;
+import datadog.environment.JavaVirtualMachine;
 import datadog.metrics.api.Monitoring;
 import datadog.remoteconfig.ConfigurationPoller;
 import datadog.remoteconfig.DefaultConfigurationPoller;
+import datadog.remoteconfig.WasmConfigurationPoller;
 import datadog.trace.api.Config;
 import datadog.trace.api.civisibility.config.BazelMode;
+import datadog.trace.bootstrap.config.provider.ConfigProvider;
 import datadog.trace.util.AgentTaskScheduler;
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
 import java.security.Security;
@@ -24,6 +27,14 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 public class SharedCommunicationObjects {
+
+  /**
+   * PoC-internal selector for the wasm remote-config engine. Deliberately not a registered (public)
+   * configuration: resolved straight from the config sources so it stays out of the
+   * supported-configurations registry.
+   */
+  private static final String REMOTE_CONFIG_WASM_ENABLED = "remote_config.wasm.enabled";
+
   private static final Logger log = LoggerFactory.getLogger(SharedCommunicationObjects.class);
 
   private static final String X_DATADOG_TEST_SESSION_TOKEN = "X-Datadog-Test-Session-Token";
@@ -172,6 +183,18 @@ public class SharedCommunicationObjects {
     } else {
       createRemaining(config);
       configUrlSupplier = new RetryConfigUrlSupplier(this, config);
+    }
+    // The wasm engine is the default (the shared libdatadog reactor), but it cannot load on
+    // Java 8: the Endive host runtime and the AOT machine classes are class-file v55. Fall
+    // back to the Java engine there rather than breaking remote configuration entirely.
+    boolean remoteConfigWasmEnabled =
+        ConfigProvider.getInstance().getBoolean(REMOTE_CONFIG_WASM_ENABLED, true);
+    if (remoteConfigWasmEnabled && JavaVirtualMachine.isJavaVersionAtLeast(11)) {
+      return new WasmConfigurationPoller(
+          config, TRACER_VERSION, containerId, entityId, configUrlSupplier, agentHttpClient);
+    }
+    if (remoteConfigWasmEnabled) {
+      log.debug("Remote configuration wasm engine unavailable on this JVM; using the Java engine");
     }
     return new DefaultConfigurationPoller(
         config, TRACER_VERSION, containerId, entityId, configUrlSupplier, agentHttpClient);
