@@ -23,8 +23,9 @@ import org.slf4j.LoggerFactory;
  *       colon and the regex: parameter {@code name}. The regex is skipped by counting braces and
  *       backslash escapes, never compiled, and may contain {@code /}; segments are only split on a
  *       {@code /} outside braces;
- *   <li>a regex that can match {@code /} (see {@link #acceptsSlash(String)}) makes the parameter a
- *       catch-all, e.g. {@code {path: .*}};
+ *   <li>a regex that may match {@code /} makes the parameter a catch-all, e.g. {@code {path: .*}}.
+ *       Only regexes built from a small allowlist of pieces that cannot match {@code /} (see {@link
+ *       #acceptsSlash(String)}) are slash-free; anything else is a catch-all;
  *   <li>everything else: static text. JAX-RS treats {@code %XX} in {@code @Path} as an escape, so a
  *       valid escape is decoded (as UTF-8) before the literal is encoded: {@code %c3%a9} and {@code
  *       é} both give {@code %C3%A9}, {@code %20} stays {@code %20}. The core always re-encodes
@@ -206,338 +207,144 @@ public final class JaxRsRouteParser {
   }
 
   /**
-   * True when {@code regex} may match a {@code /}, found by a static scan (the regex is never
-   * compiled). Outside a character class: an unescaped {@code .} or {@code /}, or an escape that
-   * may match {@code /} (see {@link #escape}). Inside a class: a member or a range that holds
-   * {@code /} (e.g. {@code !-~}), or a negated class without it. Nested classes and intersections
-   * are scanned as unions. Invalid constructs (unterminated class, unknown letter escape, malformed
-   * {@code \x}, <code>&#92;u</code> or octal escape) count as accepting {@code /}.
+   * True when {@code regex} may match a {@code /}, decided by a static scan (the regex is never
+   * compiled). A regex is slash-free only when it is built from an allowlist of pieces that cannot
+   * match {@code /}: the literals {@code [A-Za-z0-9_-]}, the escapes {@code \d} and {@code \w}, the
+   * quantifiers {@code +}, {@code *}, {@code ?}, {@code {n}}, {@code {n,}} and {@code {n,m}},
+   * alternation, plain and {@code (?:} groups, a leading {@code ^}, {@code $}, and non-negated
+   * character classes of plain characters, {@code \d}, {@code \w} and ranges that do not span
+   * {@code /}. Anything outside the allowlist (e.g. {@code .}, any other escape, negated or nested
+   * classes, flags, lookarounds, unbalanced groups) is a catch-all: a wrong true only resolves the
+   * presence per request from the bound value, a wrong false would make the parameter mandatory.
    */
   @VisibleForTesting
   static boolean acceptsSlash(String regex) {
     int len = regex.length();
+    int depth = 0;
     int i = 0;
     while (i < len) {
       char c = regex.charAt(i);
-      if (c == '\\') {
-        Atom escape = escape(regex, i);
-        if (escape.mayMatchSlash()) {
-          return true;
-        }
-        i = escape.end;
-      } else if (c == '[') {
-        int end = classEnd(regex, i);
-        if (end < 0 || classAcceptsSlash(regex, i, end)) {
-          return true;
-        }
-        i = end + 1;
-      } else if (c == '.' || c == '/') {
-        return true;
-      } else {
+      if (isSafeLiteral(c) || c == '+' || c == '*' || c == '?' || c == '|' || c == '$') {
         i++;
+      } else if (c == '\\') {
+        if (!isSafeEscape(regex, i)) {
+          return true;
+        }
+        i += 2;
+      } else if (c == '[') {
+        i = safeClassEnd(regex, i);
+      } else if (c == '{') {
+        i = safeQuantifierEnd(regex, i);
+      } else if (c == '(') {
+        if (i + 1 < len && regex.charAt(i + 1) == '?') {
+          if (i + 2 >= len || regex.charAt(i + 2) != ':') {
+            return true; // flags, lookarounds, named and atomic groups
+          }
+          i += 2;
+        }
+        depth++;
+        i++;
+      } else if (c == ')' && depth > 0) {
+        depth--;
+        i++;
+      } else if (c == '^' && i == 0) {
+        i++;
+      } else {
+        return true;
+      }
+      if (i < 0) {
+        return true;
       }
     }
-    return false;
+    return depth != 0;
   }
 
-  /** Index of the {@code ]} closing the class opened at {@code open}, or -1. */
-  private static int classEnd(String regex, int open) {
-    int depth = 0;
-    for (int i = open; i < regex.length(); i++) {
+  /** Literals that never match {@code /}: ASCII letters, digits, {@code _} and {@code -}. */
+  private static boolean isSafeLiteral(char c) {
+    return (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-';
+  }
+
+  /** Whether the backslash at {@code at} starts {@code \d} or {@code \w}. */
+  private static boolean isSafeEscape(String regex, int at) {
+    if (at + 1 >= regex.length()) {
+      return false;
+    }
+    char e = regex.charAt(at + 1);
+    return e == 'd' || e == 'w';
+  }
+
+  /**
+   * Index after the {@code ]} closing the class opened at {@code open}, or -1 when the class is not
+   * in the allowlist: negated, starting with {@code ]}, unterminated, holding a nested class, an
+   * intersection, a {@code /}, an escape other than {@code \d} and {@code \w}, or a range that
+   * spans {@code /} or has an escape as a bound. A {@code -} first or last is a literal.
+   */
+  private static int safeClassEnd(String regex, int open) {
+    int len = regex.length();
+    int i = open + 1;
+    if (i < len && (regex.charAt(i) == '^' || regex.charAt(i) == ']')) {
+      return -1;
+    }
+    while (i < len) {
       char c = regex.charAt(i);
+      if (c == ']') {
+        return i + 1;
+      }
       if (c == '\\') {
+        if (!isSafeEscape(regex, i)) {
+          return -1;
+        }
+        i += 2;
+      } else if (!isSafeClassChar(regex, i)) {
+        return -1;
+      } else if (i + 2 < len && regex.charAt(i + 1) == '-' && regex.charAt(i + 2) != ']') {
+        char to = regex.charAt(i + 2);
+        if (to == '\\' || !isSafeClassChar(regex, i + 2) || c > to || (c <= '/' && '/' <= to)) {
+          return -1;
+        }
+        i += 3;
+      } else {
         i++;
-      } else if (c == '[') {
-        depth++;
-      } else if (c == ']' && --depth == 0) {
-        return i;
       }
     }
     return -1;
   }
 
-  /** Whether the class between {@code open} ({@code [}) and {@code end} ({@code ]}) admits '/'. */
-  private static boolean classAcceptsSlash(String regex, int open, int end) {
-    int i = open + 1;
-    boolean negated = i < end && regex.charAt(i) == '^';
-    if (negated) {
-      i++;
-    }
-    boolean hasSlash = false;
-    int previous = Atom.NONE; // the last member, the possible start of a range
-    while (i < end && !hasSlash) {
-      Atom member;
-      if (isRangeDash(regex, i, end, previous)) {
-        member = classMember(regex, i + 1);
-        hasSlash = rangeHasSlash(previous, member.code);
-        previous = Atom.NONE;
-      } else {
-        member = classMember(regex, i);
-        hasSlash = member.mayMatchSlash();
-        previous = member.code;
-      }
-      i = member.end;
-    }
-    return negated != hasSlash;
-  }
-
-  /** Whether the {@code -} at {@code i} joins {@code previous} and the next member into a range. */
-  private static boolean isRangeDash(String regex, int i, int end, int previous) {
-    return regex.charAt(i) == '-'
-        && (previous >= 0 || previous == Atom.UNKNOWN_CHAR)
-        && i + 1 < end
-        && regex.charAt(i + 1) != '[';
-  }
-
-  /** A range admits '/' when it spans it; a bound that is not a known character counts as yes. */
-  private static boolean rangeHasSlash(int from, int to) {
-    return from < 0 || to < 0 || (from <= '/' && '/' <= to);
-  }
-
-  /** The class member at {@code at}: an escape, a syntax character or a plain character. */
-  private static Atom classMember(String regex, int at) {
+  /** A plain class member: not {@code /}, {@code [}, {@code ]} or the start of {@code &&}. */
+  private static boolean isSafeClassChar(String regex, int at) {
     char c = regex.charAt(at);
-    if (c == '\\') {
-      return escape(regex, at);
-    }
-    boolean syntax = c == '[' || c == ']' || c == '^' || c == '&';
-    return new Atom(at + 1, syntax ? Atom.NONE : c);
+    return c != '/'
+        && c != '['
+        && c != ']'
+        && !(c == '&' && at + 1 < regex.length() && regex.charAt(at + 1) == '&');
   }
 
   /**
-   * The escape starting with the backslash at {@code at}, shared by the scans inside and outside
-   * classes. The character escapes {@code \/}, {@code \x2F}, {@code \x{2F}}, <code>&#92;u002F
-   * </code>, octal {@code \057} / {@code \0057}, {@code \co} and {@code \N{SOLIDUS}} are a {@code
-   * /}; {@code \S}, {@code \W}, {@code \D}, {@code \H}, {@code \V} and {@code \X} accept it; {@code
-   * \p{..}} accepts it for a property that holds it (see {@link #propertyHasSlash}) and {@code
-   * \P{..}} for one that does not; a {@code \Q..\E} quote accepts it when the quoted text holds it.
+   * Index after the quantifier {@code {n}}, {@code {n,}} or {@code {n,m}} opened at {@code open},
+   * or -1 when it is not one.
    */
-  private static Atom escape(String regex, int at) {
+  private static int safeQuantifierEnd(String regex, int open) {
     int len = regex.length();
-    if (at + 1 >= len) {
-      return new Atom(len, Atom.NONE); // trailing backslash
+    int i = skipDigits(regex, open + 1);
+    if (i == open + 1) {
+      return -1;
     }
-    char e = regex.charAt(at + 1);
-    int from = at + 2;
-    switch (e) {
-      case 'Q':
-        return quote(regex, from);
-      case 'p':
-      case 'P':
-        return property(regex, from, e == 'P');
-      case 'x':
-        return from < len && regex.charAt(from) == '{'
-            ? bracedHex(regex, from)
-            : hex(regex, from, from + 2);
-      case 'u':
-        return hex(regex, from, from + 4);
-      case '0':
-        return octal(regex, from);
-      case 'c':
-        return from < len ? new Atom(from + 1, regex.charAt(from) ^ 0x40) : Atom.invalid(len);
-      case 'N':
-        return named(regex, from);
-      case 'k':
-        int close = regex.indexOf('>', from);
-        return new Atom(close < 0 ? len : close + 1, Atom.NONE); // back reference
-      default:
-        return new Atom(from, simpleEscape(e));
+    if (i < len && regex.charAt(i) == ',') {
+      i = skipDigits(regex, i + 1);
     }
+    return i < len && regex.charAt(i) == '}' ? i + 1 : -1;
   }
 
-  /** The code of a one-character escape {@code \e}: a character, {@link Atom#ANY} or NONE. */
-  private static int simpleEscape(char e) {
-    switch (e) {
-      case 'S':
-      case 'W':
-      case 'D':
-      case 'H':
-      case 'V':
-      case 'X':
-        return Atom.ANY;
-      case 's':
-      case 'w':
-      case 'd':
-      case 'h':
-      case 'v':
-      case 'R':
-      case 'b':
-      case 'B':
-      case 'A':
-      case 'z':
-      case 'Z':
-      case 'G':
-      case 'E':
-        return Atom.NONE; // classes without '/' and zero-width assertions
-      case 't':
-        return '\t';
-      case 'n':
-        return '\n';
-      case 'r':
-        return '\r';
-      case 'f':
-        return '\f';
-      case 'a':
-        return 0x07;
-      case 'e':
-        return 0x1B;
-      default:
-        if (e >= '1' && e <= '9') {
-          return Atom.NONE; // back reference: its group is scanned where it is declared
-        }
-        // an unknown letter escape is invalid in Java: count it as accepting anything
-        return (e >= 'a' && e <= 'z') || (e >= 'A' && e <= 'Z') ? Atom.ANY : e;
-    }
-  }
-
-  /** {@code \Q..\E} quote whose text starts at {@code from}; unterminated runs to the end. */
-  private static Atom quote(String regex, int from) {
-    int end = regex.indexOf("\\E", from);
-    int stop = end < 0 ? regex.length() : end;
-    int slash = regex.indexOf('/', from);
-    return new Atom(end < 0 ? stop : end + 2, slash >= 0 && slash < stop ? Atom.ANY : Atom.NONE);
-  }
-
-  /** {@code \x{h..h}} with its brace at {@code open}. */
-  private static Atom bracedHex(String regex, int open) {
-    int close = regex.indexOf('}', open);
-    if (close < 0 || close == open + 1 || close - open > 7) {
-      return Atom.invalid(close < 0 ? regex.length() : close + 1);
-    }
-    Atom atom = hex(regex, open + 1, close);
-    return new Atom(close + 1, atom.code);
-  }
-
-  /**
-   * The character whose hex digits are {@code [from, to)} ({@code \xhh}, <code>&#92;uhhhh</code>).
-   */
-  private static Atom hex(String regex, int from, int to) {
-    if (to > regex.length()) {
-      return Atom.invalid(regex.length());
-    }
-    int code = 0;
-    for (int i = from; i < to; i++) {
-      int digit = Character.digit(regex.charAt(i), 16);
-      if (digit < 0) {
-        return Atom.invalid(to);
-      }
-      code = code * 16 + digit;
-    }
-    return code > Character.MAX_CODE_POINT ? Atom.invalid(to) : new Atom(to, code);
-  }
-
-  /**
-   * Octal escape {@code \0n}, {@code \0nn} or {@code \0mnn} (m at most 3), digits at {@code from}.
-   */
-  private static Atom octal(String regex, int from) {
-    int len = regex.length();
-    int max = from < len && regex.charAt(from) <= '3' ? 3 : 2;
-    int code = 0;
+  private static int skipDigits(String regex, int from) {
     int i = from;
-    while (i < len && i - from < max && regex.charAt(i) >= '0' && regex.charAt(i) <= '7') {
-      code = code * 8 + regex.charAt(i) - '0';
+    while (i < regex.length() && regex.charAt(i) >= '0' && regex.charAt(i) <= '9') {
       i++;
     }
-    return i == from ? Atom.invalid(i) : new Atom(i, code);
-  }
-
-  /**
-   * {@code \N{name}}: only {@code SOLIDUS} is resolved, any other name is a character but not '/'.
-   */
-  private static Atom named(String regex, int from) {
-    int close = from < regex.length() && regex.charAt(from) == '{' ? regex.indexOf('}', from) : -1;
-    if (close < 0) {
-      return Atom.invalid(regex.length());
-    }
-    String name = regex.substring(from + 1, close).trim();
-    return new Atom(close + 1, "SOLIDUS".equalsIgnoreCase(name) ? '/' : Atom.UNKNOWN_CHAR);
-  }
-
-  /** {@code \p{..}} or, when {@code negated}, {@code \P{..}}, with the name at {@code from}. */
-  private static Atom property(String regex, int from, boolean negated) {
-    int end = propertyEnd(regex, from);
-    boolean hasSlash = propertyHasSlash(regex, from, end);
-    return new Atom(end, hasSlash != negated ? Atom.ANY : Atom.NONE);
-  }
-
-  /**
-   * Index after the {@code \p} property name starting at {@code from} ({@code X} or {@code {..}}).
-   */
-  private static int propertyEnd(String regex, int from) {
-    if (from < regex.length() && regex.charAt(from) == '{') {
-      int close = regex.indexOf('}', from);
-      return close < 0 ? regex.length() : close + 1;
-    }
-    return Math.min(from + 1, regex.length());
-  }
-
-  /**
-   * Whether the {@code \p} property in {@code [from, end)} includes '/' (category Po, script
-   * Common, block Basic Latin). Other names are taken as without it, so {@code \P} of an unlisted
-   * name counts as accepting '/'.
-   */
-  private static boolean propertyHasSlash(String regex, int from, int end) {
-    String name = regex.substring(from, end);
-    if (name.startsWith("{")) {
-      name = name.substring(1, name.length() - (name.endsWith("}") ? 1 : 0));
-    }
-    switch (name) {
-      case "P":
-      case "Po":
-      case "IsP":
-      case "IsPo":
-      case "gc=P":
-      case "gc=Po":
-      case "general_category=P":
-      case "general_category=Po":
-      case "Punct":
-      case "IsPunctuation":
-      case "Graph":
-      case "Print":
-      case "ASCII":
-      case "InBasicLatin":
-      case "InBasic_Latin":
-      case "IsCommon":
-      case "sc=Common":
-      case "script=Common":
-      case "IsAssigned":
-      case "javaDefined":
-      case "all":
-        return true;
-      default:
-        return false;
-    }
-  }
-
-  /**
-   * One element of a regex: where it ends and what it matches, a single character (its code) or one
-   * of the negative codes.
-   */
-  private static final class Atom {
-    /** Matches no '/' and is not a character (a class without '/' or an assertion). */
-    static final int NONE = -1;
-
-    /** May match '/' (a class or quote that holds it, or an invalid construct). */
-    static final int ANY = -2;
-
-    /** A single character that is not '/' but whose code is unknown (a named character). */
-    static final int UNKNOWN_CHAR = -3;
-
-    final int end;
-    final int code;
-
-    Atom(int end, int code) {
-      this.end = end;
-      this.code = code;
-    }
-
-    static Atom invalid(int end) {
-      return new Atom(end, ANY);
-    }
-
-    boolean mayMatchSlash() {
-      return code == '/' || code == ANY;
-    }
+    return i;
   }
 
   /** Adds the literal in {@code [start, end)} with its {@code %XX} escapes decoded. */
